@@ -77,7 +77,9 @@ frontmatter, body skeleton, slug rule, and invariants. Everything below assumes 
    bullet (no `^[...]` marker). Say in your report that the fallback append was used.
 
 6. **Restore Human Insight.** Replace the `## Human Insight` section of your output with the
-   body you captured in step 4 (verbatim). If there was none, leave it empty.
+   body you captured in step 4 (verbatim). If your output lacks the heading, append
+   `## Human Insight` with the captured body at the end — never drop the captured text.
+   If there was none, leave it empty.
 
 7. **Write the note** back to the same `notes/<slug>.md` (overwrite), with `updated:` set to
    today. Reuse the existing slug/filename — the note's identity does not change.

@@ -38,17 +38,19 @@ export function chunkText(text, maxChars) {
 
 // Merge per-chunk update lists into one update per target note, concatenating
 // additions — so the fan-out makes a single updateNote call per note even when
-// multiple chunks proposed changes to it.
-function mergeUpdates(updateLists) {
+// multiple chunks proposed changes to it. Keys use the slug rule (case-insensitive)
+// so spelling variants of the same target from different chunks merge too.
+export function mergeUpdates(updateLists) {
   const byNote = new Map();
   for (const updates of updateLists) {
     for (const { note, addition } of updates) {
       if (!note || !addition) continue;
-      if (!byNote.has(note)) byNote.set(note, []);
-      byNote.get(note).push(addition);
+      const key = String(note).replace(/[^a-zA-Z0-9一-鿿]+/g, '-').replace(/^-|-$/g, '').toLowerCase();
+      if (!byNote.has(key)) byNote.set(key, { note, additions: [] });
+      byNote.get(key).additions.push(addition);
     }
   }
-  return [...byNote.entries()].map(([note, additions]) => ({ note, addition: additions.join('\n\n') }));
+  return [...byNote.values()].map(({ note, additions }) => ({ note, addition: additions.join('\n\n') }));
 }
 
 // personaText/structureText are optional pass-1-only guidance loaded from

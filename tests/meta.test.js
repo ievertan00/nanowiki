@@ -3,7 +3,7 @@ import { test, describe, beforeEach, afterEach } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { updateMOC, updateIndex, updateWikiDomains, updateQuestions, parseFrontmatter, hashSource, findStaleSources } from '../src/meta.js';
+import { updateMOC, updateIndex, updateWikiDomains, updateQuestions, parseFrontmatter, hashSource, findStaleSources, readLedger } from '../src/meta.js';
 
 function writeNote(dir, slug, { title = slug, domain = 'ai', topic = 'llm', openQuestions = [] } = {}) {
   const oq = openQuestions.length ? openQuestions.map(q => `- ${q}`).join('\n') : '';
@@ -45,6 +45,21 @@ describe('derived files', () => {
     assert.match(ai, /## inference\n- \[\[kv-cache\|KV Cache Reuse\]\]/);
     assert.match(ai, /## training\n- \[\[lora\|LoRA Fine-Tuning\]\]/);
     assert.ok(fs.existsSync(path.join(vault, 'moc', 'networking.md')));
+  });
+
+  test('updateMOC slugifies model-controlled domains so they cannot escape moc/', () => {
+    writeNote(vault, 'evil', { domain: '../../escape' });
+    updateMOC(vault);
+    assert.ok(fs.existsSync(path.join(vault, 'moc', 'escape.md')));
+    assert.ok(!fs.existsSync(path.join(path.dirname(vault), 'escape.md')), 'must not write outside the vault');
+  });
+
+  test('updateMOC removes MOC files whose domain no longer exists', () => {
+    writeNote(vault, 'kv-cache', { domain: 'ai' });
+    fs.writeFileSync(path.join(vault, 'moc', 'gone-domain.md'), 'stale');
+    updateMOC(vault);
+    assert.ok(fs.existsSync(path.join(vault, 'moc', 'ai.md')));
+    assert.ok(!fs.existsSync(path.join(vault, 'moc', 'gone-domain.md')));
   });
 
   test('updateIndex writes a sorted catalog to meta/index.md', () => {
@@ -121,6 +136,12 @@ describe('findStaleSources', () => {
   test('an unchanged source is fresh', () => {
     fs.writeFileSync(path.join(vault, 'sources', 'paper.md'), 'same content');
     writeLedger({ h1: { title: 'paper', date: '2026-01-01', file: 'paper.md', fileHash: hashSource('same content'), notes: ['n'] } });
+    assert.deepStrictEqual(findStaleSources(vault), []);
+  });
+
+  test('a corrupt ledger throws for writers but only warns for staleness reads', () => {
+    fs.writeFileSync(path.join(vault, 'meta', 'ingested.json'), '{corrupt');
+    assert.throws(() => readLedger(vault), /corrupt/);
     assert.deepStrictEqual(findStaleSources(vault), []);
   });
 

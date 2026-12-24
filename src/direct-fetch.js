@@ -70,6 +70,7 @@ export function createDirectFetch(localAddress) {
           }
           const chunks = [];
           res.on("data", (c) => chunks.push(c));
+          res.on("error", reject);
           res.on("end", () => {
             const buf = Buffer.concat(chunks);
             const str = buf.toString();

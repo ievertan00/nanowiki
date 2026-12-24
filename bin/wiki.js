@@ -4,6 +4,7 @@ import chalk from 'chalk';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
+import { createRequire } from 'node:module';
 import { loadConfig, saveTaxonomy } from '../src/config.js';
 import { initVault, appendLog } from '../src/vault.js';
 import { buildCatalog, selectCandidates } from '../src/retrieve.js';
@@ -15,7 +16,7 @@ import { loadPersona, loadStructure } from '../src/templates.js';
 import { isUrl, fetchUrlSource } from '../src/fetch-source.js';
 import pdfParse from 'pdf-parse';
 import { isImageFile, ocrImage } from '../src/ocr.js';
-import { updateMOC, updateIndex, updateWikiDomains, updateQuestions, hashSource, findStaleSources, renderStaleSources } from '../src/meta.js';
+import { updateMOC, updateIndex, updateWikiDomains, updateQuestions, hashSource, findStaleSources, renderStaleSources, readLedger } from '../src/meta.js';
 
 const program = new Command();
 let config;
@@ -45,17 +46,25 @@ if (invokedCommand(process.argv) !== 'init') {
   }
 }
 
+// Async command actions reject outside commander's sync flow — surface a clean
+// message (provider/network errors are the common case) instead of a raw stack.
+process.on('unhandledRejection', (e) => {
+  console.error(chalk.red(e?.message || String(e)));
+  process.exit(1);
+});
+
 program
   .name('wiki')
   .description('Personal Wiki CLI')
-  .version('1.0.0')
+  .version(createRequire(import.meta.url)('../package.json').version)
   .option('--provider <name>', 'LLM provider', process.env.WIKI_PROVIDER || 'gemini')
   .option('--lang <code>', 'Output language: zh (Simplified Chinese) or en (English)');
 
 // --lang overrides the language resolved from .env / wiki-config.json (default zh).
+// `init` runs before any config exists — it reads --lang itself in its action.
 program.hook('preAction', () => {
   const { lang } = program.opts();
-  if (lang) config.language = lang;
+  if (lang && config) config.language = lang;
 });
 
 function extractFrontmatter(content) {
@@ -122,7 +131,7 @@ async function runIngestWorkflow(arg, { provider, force = false, personaText, st
 
   const sourceHash = hashSource(sourceContent);
   const ledgerPath = path.join(config.wikiPath, 'meta', 'ingested.json');
-  const ledger = fs.existsSync(ledgerPath) ? JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) : {};
+  const ledger = readLedger(config.wikiPath);
   if (ledger[sourceHash] && !force) {
     console.log(chalk.yellow(`Already ingested on ${ledger[sourceHash].date} as "${ledger[sourceHash].title}". Use --force to re-ingest.`));
     return { skipped: true, sourceTitle, prior: ledger[sourceHash] };
@@ -384,31 +393,34 @@ program
 
     if (process.stdin.isTTY && process.stdout.isTTY) {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      while (true) {
-        console.log('\n' + answer + '\n');
-        const more = (await rl.question(chalk.cyan('Any further question? [Y/n] '))).trim();
-        if (/^n/i.test(more)) break;
+      try {
+        while (true) {
+          console.log('\n' + answer + '\n');
+          const more = (await rl.question(chalk.cyan('Any further question? [Y/n] '))).trim();
+          if (/^n/i.test(more)) break;
 
-        // Offer related follow-ups to pursue next: the user can type a number to
-        // pick one, or just type their own question. Best-effort — a failed
-        // suggestion call simply shows nothing rather than blocking the prompt.
-        let suggestions = [];
-        try {
-          suggestions = await suggestQuestions(config, { answer, providerName: options.provider });
-        } catch { /* suggestions are optional */ }
-        if (suggestions.length) {
-          console.log(chalk.gray('Related questions you might ask:'));
-          suggestions.forEach((q, i) => console.log(chalk.gray(`  ${i + 1}. ${q}`)));
+          // Offer related follow-ups to pursue next: the user can type a number to
+          // pick one, or just type their own question. Best-effort — a failed
+          // suggestion call simply shows nothing rather than blocking the prompt.
+          let suggestions = [];
+          try {
+            suggestions = await suggestQuestions(config, { answer, providerName: options.provider });
+          } catch { /* suggestions are optional */ }
+          if (suggestions.length) {
+            console.log(chalk.gray('Related questions you might ask:'));
+            suggestions.forEach((q, i) => console.log(chalk.gray(`  ${i + 1}. ${q}`)));
+          }
+
+          let followUp = (await rl.question(chalk.cyan('> '))).trim();
+          if (!followUp) continue;
+          const picked = /^\d+$/.test(followUp) ? suggestions[Number(followUp) - 1] : null;
+          if (picked) followUp = picked;
+          console.log(chalk.blue('Updating answer...'));
+          answer = await refineAnswer(config, { answer, followUp, providerName: options.provider, personaText, structureText });
         }
-
-        let followUp = (await rl.question(chalk.cyan('> '))).trim();
-        if (!followUp) continue;
-        const picked = /^\d+$/.test(followUp) ? suggestions[Number(followUp) - 1] : null;
-        if (picked) followUp = picked;
-        console.log(chalk.blue('Updating answer...'));
-        answer = await refineAnswer(config, { answer, followUp, providerName: options.provider, personaText, structureText });
+      } finally {
+        rl.close();
       }
-      rl.close();
     }
 
     console.log(chalk.blue('Formatting note...'));
@@ -581,146 +593,17 @@ program
     const arg = fileParts.join(' ').trim();
     const options = program.opts();
     const { personaText, structureText } = resolveTemplates(cmdOptions);
-
-    // A URL is fetched via a domain adapter and saved into sources/; otherwise
-    // resolve a bare filename against sources/, then the literal path (cwd/absolute).
-    let sourceContent, sourceTitle, fetched = null, localFile = null;
-    if (isUrl(arg)) {
-      console.log(chalk.blue(`Fetching ${arg}...`));
-      try {
-        fetched = await fetchUrlSource(arg);
-      } catch (e) {
-        console.error(chalk.red(e.message));
-        process.exit(1);
-      }
-      sourceContent = fetched.content;
-      sourceTitle = fetched.title;
-    } else {
-      const inSources = path.join(config.wikiPath, 'sources', arg);
-      localFile = fs.existsSync(inSources) ? inSources : arg;
-      if (!fs.existsSync(localFile)) {
-        console.error(chalk.red(`File not found: ${arg} (looked in ${path.join(config.wikiPath, 'sources')} and as a literal path)`));
-        process.exit(1);
-      }
-      if (path.extname(localFile).toLowerCase() === '.pdf') {
-        sourceContent = (await pdfParse(fs.readFileSync(localFile))).text;
-      } else if (isImageFile(localFile)) {
-        // Images have no text to readFileSync — OCR them via tesseract.js. The
-        // recognized text then flows through the same ledger/literature/fan-out path.
-        sourceContent = await ocrImage(localFile);
-      } else {
-        sourceContent = fs.readFileSync(localFile, 'utf8');
-      }
-      sourceTitle = path.basename(localFile, path.extname(localFile));
+    try {
+      await runIngestWorkflow(arg, {
+        provider: options.provider,
+        force: cmdOptions.force,
+        personaText,
+        structureText
+      });
+    } catch (e) {
+      console.error(chalk.red(e.message));
+      process.exit(1);
     }
-
-    // Idempotency ledger: the same source content is never ingested twice, since
-    // re-running the fan-out would duplicate additions in the target notes.
-    const sourceHash = hashSource(sourceContent);
-    const ledgerPath = path.join(config.wikiPath, 'meta', 'ingested.json');
-    const ledger = fs.existsSync(ledgerPath) ? JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) : {};
-    if (ledger[sourceHash] && !cmdOptions.force) {
-      console.log(chalk.yellow(`Already ingested on ${ledger[sourceHash].date} as "${ledger[sourceHash].title}". Use --force to re-ingest.`));
-      return;
-    }
-
-    // Pin a copy of the source in sources/ — the anchor that ^[citation] markers
-    // and staleness tracking point at. Done after the ledger check so a skipped
-    // re-ingest never rewrites the stored copy (a re-fetch with a fresh `fetched:`
-    // date would otherwise look like a stale source).
-    let sourceFile;
-    const sourcesDir = path.join(config.wikiPath, 'sources');
-    if (fetched) {
-      const savedSource = saveFetchedSource(config.wikiPath, fetched);
-      sourceFile = path.basename(savedSource);
-      console.log(chalk.green(`Source saved: ${savedSource}`));
-    } else if (path.resolve(path.dirname(localFile)).toLowerCase() === path.resolve(sourcesDir).toLowerCase()) {
-      sourceFile = path.basename(localFile);
-    } else {
-      const ext = path.extname(localFile);
-      sourceFile = path.basename(localFile, ext).replace(/[^a-zA-Z0-9一-鿿]+/g, '-').replace(/^-|-$/g, '') + ext;
-      fs.copyFileSync(localFile, path.join(sourcesDir, sourceFile));
-      console.log(chalk.green(`Source copied: ${path.join(sourcesDir, sourceFile)}`));
-    }
-    const sourceSlug = path.basename(sourceFile, path.extname(sourceFile));
-
-    console.log(chalk.blue(`Ingesting "${sourceTitle}"... (provider: ${options.provider})`));
-    const candidates = selectCandidates(buildCatalog(config.wikiPath), sourceContent);
-
-    // Pass 1+2: extract summary and generate literature note
-    const { literatureNote, updates } = await ingestSource(config, {
-      sourceContent,
-      sourceTitle,
-      candidates,
-      providerName: options.provider,
-      personaText,
-      structureText
-    });
-
-    // Save literature note. URL ingests cite the original URL; file ingests cite the
-    // actual sources/ file as an Obsidian wikilink. The local snapshot remains the
-    // anchor for citation markers and staleness tracking in both cases.
-    const literatureWithSource = literatureNote.replace(/^source:.*$/m, () => `source: ${sourceFrontmatterValue(sourceFile, fetched?.url)}`);
-    const { domain, topic, title } = extractFrontmatter(literatureWithSource);
-    const noteTitle = title || sourceTitle;
-    const { path: savedPath, renamed } = saveNote(config.wikiPath, { title: noteTitle, content: literatureWithSource });
-    if (renamed) warnCollision(savedPath, noteTitle);
-    saveTaxonomy(config.wikiPath, config, domain, topic);
-    console.log(chalk.green(`Literature note: ${savedPath}`));
-
-    // Update existing notes. Each target is independent: one failure is recorded
-    // and the fan-out continues, so a mid-run error never leaves silent gaps.
-    let updatedCount = 0;
-    const outcomes = [];
-    const derivedNotes = [path.basename(savedPath, '.md')];
-    for (const { note, addition } of updates) {
-      const notePath = slugToPath(config.wikiPath, note);
-      if (!fs.existsSync(notePath)) {
-        outcomes.push(`skipped: ${note} (not found)`);
-        console.log(chalk.yellow(`  Skipped (not found): ${note}`));
-        continue;
-      }
-      try {
-        const existing = fs.readFileSync(notePath, 'utf8');
-        const humanInsight = extractHumanInsight(existing);
-        const { content: updated, preserved } = await updateNote(config, {
-          existingContent: existing,
-          addition,
-          sourceTitle,
-          sourceSlug,
-          providerName: options.provider
-        });
-        // Through saveNote so the update gets the same cleaning, dead-link capture,
-        // and `updated:` bump as a fresh note (slugs are slugify-idempotent, so the
-        // title `note` resolves back to notePath).
-        saveNote(config.wikiPath, { title: note, content: restoreHumanInsight(updated, humanInsight), allowOverwrite: true, slug: path.basename(notePath, '.md') });
-        updatedCount++;
-        derivedNotes.push(path.basename(notePath, '.md'));
-        outcomes.push(preserved ? `updated: ${note}` : `updated: ${note} (fallback append — rewrite dropped existing facts)`);
-        console.log(chalk.green(`  Updated: ${note}${preserved ? '' : ' (fallback append)'}`));
-      } catch (e) {
-        outcomes.push(`failed: ${note} (${e.message})`);
-        console.error(chalk.red(`  Failed: ${note} — ${e.message}`));
-      }
-    }
-
-    // `file`/`fileHash` anchor staleness detection (findStaleSources) to the vault
-    // copy; `notes` records what this source produced, so a stale source can name
-    // the notes that need refreshing.
-    ledger[sourceHash] = {
-      title: sourceTitle,
-      date: new Date().toISOString().slice(0, 10),
-      file: sourceFile,
-      fileHash: hashSource(fs.readFileSync(path.join(sourcesDir, sourceFile))),
-      notes: derivedNotes
-    };
-    fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
-
-    appendLog(config.wikiPath, 'ingest', sourceTitle, outcomes);
-    console.log(chalk.green(`\nDone. 1 literature note + ${updatedCount} updated.`));
-    updateMOC(config.wikiPath);
-    updateIndex(config.wikiPath);
-    updateWikiDomains(config.wikiPath);
   });
 
 // ── deep-ingest ────────────────────────────────────────────────────────────────
@@ -889,67 +772,7 @@ program
   .option('--fix', 'Apply the safe machine-applicable fixes (typed links between existing notes)')
   .action(async (cmdOptions) => {
     const options = program.opts();
-    console.log(chalk.blue(`Linting wiki... (provider: ${options.provider})`));
-
-    // Combine similar domains first, then regenerate derived files so the report
-    // reflects the consolidated taxonomy.
-    const consolidation = await consolidateDomains(config, { providerName: options.provider });
-
-    // Deterministic, code-only: enforce the <domain>-<topic>-<title> filename schema,
-    // rewriting inbound links. Runs after consolidation so canonical domains land in
-    // filenames, and before the regen so derived files reflect the new names.
-    const { renamed, flagged } = renameToSchema(config.wikiPath);
-    let schemaSection = '';
-    if (renamed.length) schemaSection += `## Schema Renames\n\n${renamed.map(r => `- \`${r.from}\` → \`${r.to}\``).join('\n')}\n\n`;
-    if (flagged.length) schemaSection += `## Off-Schema (needs domain/topic)\n\n${flagged.map(s => `- [[${s}]]`).join('\n')}\n\n`;
-
-    updateMOC(config.wikiPath);
-    updateIndex(config.wikiPath);
-    updateWikiDomains(config.wikiPath);
-
-    // Deterministic, code-only: backfill the frontmatter source: field on notes that
-    // predate the ask/query source-stamping fix, by matching their title to a file in
-    // sources/. Runs before checkCitations so the report reflects the filled state.
-    const { filled, unmatched } = backfillSources(config.wikiPath);
-    let backfillSection = '';
-    if (filled.length) backfillSection += `## Source Backfill\n\n${filled.map(b => `- [[${b.note}]] → \`source: ${b.source}\``).join('\n')}\n\n`;
-    if (unmatched.length) backfillSection += `## Missing Source (no file in sources/ matches the title)\n\n${unmatched.map(s => `- [[${s}]]`).join('\n')}\n\n`;
-
-    // Deterministic checks (no LLM): citation markers that no longer resolve to a
-    // file in sources/, and ingested sources whose file changed since ingestion.
-    let staticChecks = '';
-    const broken = checkCitations(config.wikiPath);
-    if (broken.length) {
-      staticChecks += `## Broken Source Citations\n\n${broken.map(b => b.kind === 'frontmatter'
-        ? `- [[${b.note}]] has \`source: ${b.marker}\` — no matching file in sources/`
-        : `- [[${b.note}]] cites \`^[${b.marker}]\` — no matching file in sources/`
-      ).join('\n')}\n\n`;
-    }
-    const staleSection = renderStaleSources(findStaleSources(config.wikiPath));
-    if (staleSection) staticChecks += `${staleSection}\n`;
-
-    const { report: lintReport, ops } = await lintWiki(config, { providerName: options.provider });
-    let report = `${backfillSection}${staticChecks}${schemaSection}${consolidation}\n${lintReport}`;
-
-    const date = new Date().toISOString().slice(0, 10);
-    if (cmdOptions.fix && ops.length) {
-      const results = applyLintOps(config.wikiPath, ops);
-      report += `\n\n## Applied Fixes\n\n${results.map(r => `- ${r}`).join('\n')}\n`;
-      appendLog(config.wikiPath, 'lint-fix', date, results);
-    } else if (ops.length) {
-      report += `\n\n## Proposed Fixes (run \`wiki lint --fix\` to apply)\n\n${ops.map(o => `- ${o.op}: ${o.from} —${o.type}→ ${o.to}`).join('\n')}\n`;
-    }
-
-    // Save report to meta/
-    const reportPath = path.join(config.wikiPath, 'meta', `lint-${date}.md`);
-    fs.writeFileSync(reportPath, report);
-
-    appendLog(config.wikiPath, 'lint', date, [
-      ...filled.map(b => `source-filled: ${b.note} -> ${b.source}`),
-      ...renamed.map(r => `renamed: ${r.from} -> ${r.to}`),
-      ...flagged.map(s => `off-schema: ${s}`)
-    ]);
-    console.log(chalk.green(`Report saved: ${reportPath}`));
+    const { report } = await runLintWorkflow({ provider: options.provider, fix: cmdOptions.fix });
     console.log('\n' + report);
   });
 

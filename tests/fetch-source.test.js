@@ -61,6 +61,13 @@ test('fetchUrlSource surfaces HTTP errors', async () => {
   await assert.rejects(fetchUrlSource('https://e.com', fakeFetch), /403/);
 });
 
+test('fetchUrlSource sets a timeout signal and wraps network failures with the URL', async () => {
+  let seen;
+  const fakeFetch = async (url, opts) => { seen = opts; throw new Error('socket hang up'); };
+  await assert.rejects(fetchUrlSource('https://e.com', fakeFetch), /e\.com.*socket hang up/);
+  assert.ok(seen.signal, 'a timeout signal must be set');
+});
+
 test('fetchUrlSource rejects thin SPA/paywall content', async () => {
   const fakeFetch = async () => ({ ok: true, text: async () => 'Title: App\n\nMarkdown Content:\nLoading...' });
   await assert.rejects(fetchUrlSource('https://spa.example/app', fakeFetch), /too little readable content/);

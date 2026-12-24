@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { updateNote, ingestSource, chunkText } from '../src/ingest.js';
+import { updateNote, ingestSource, chunkText, mergeUpdates } from '../src/ingest.js';
 
 const EXISTING = `---
 title: KV Cache Reuse
@@ -143,6 +143,32 @@ describe('chunkText', () => {
   test('hard-splits a single paragraph longer than the limit', () => {
     const text = 'x'.repeat(120);
     assert.deepStrictEqual(chunkText(text, 50), ['x'.repeat(50), 'x'.repeat(50), 'x'.repeat(20)]);
+  });
+});
+
+describe('mergeUpdates', () => {
+  test('merges additions per target across chunks', () => {
+    const merged = mergeUpdates([
+      [{ note: 'KV Cache', addition: 'fact one' }],
+      [{ note: 'KV Cache', addition: 'fact two' }, { note: 'LoRA', addition: 'other' }]
+    ]);
+    assert.deepStrictEqual(merged, [
+      { note: 'KV Cache', addition: 'fact one\n\nfact two' },
+      { note: 'LoRA', addition: 'other' }
+    ]);
+  });
+
+  test('slug-variant spellings of the same target merge into one update', () => {
+    const merged = mergeUpdates([
+      [{ note: 'Note A', addition: 'x' }],
+      [{ note: 'note-a', addition: 'y' }]
+    ]);
+    assert.strictEqual(merged.length, 1);
+    assert.strictEqual(merged[0].addition, 'x\n\ny');
+  });
+
+  test('drops entries missing note or addition', () => {
+    assert.deepStrictEqual(mergeUpdates([[{ note: '', addition: 'x' }, { note: 'A', addition: '' }]]), []);
   });
 });
 

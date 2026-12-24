@@ -9,7 +9,12 @@ export class StructuredOutputError extends Error {
 }
 
 export function parseJsonObject(text) {
-  const cleaned = String(text ?? '').replace(/```json|```/gi, '').trim();
+  // Strip only an OUTER wrapper fence — stripping every ``` would corrupt code
+  // fences inside JSON string values (e.g. a note body containing ```js blocks).
+  const cleaned = String(text ?? '').trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start < 0 || end <= start) throw new StructuredOutputError('Model output does not contain a JSON object.', { output: text });

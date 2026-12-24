@@ -75,4 +75,16 @@ describe('wiki init', () => {
     assertVault(argTarget);
     assert.ok(!fs.existsSync(path.join(envTarget, 'notes')), 'WIKI_PATH target should be ignored');
   });
+
+  test('--lang before init does not crash and seeds the language', () => {
+    const res = spawnSync('node', [bin, '--lang', 'en', 'init'], {
+      cwd: tempDir,
+      env: { ...process.env, WIKI_PATH: '' },
+      encoding: 'utf8'
+    });
+    assert.strictEqual(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    assertVault(tempDir);
+    const cfg = JSON.parse(fs.readFileSync(path.join(tempDir, 'wiki-config.json'), 'utf8'));
+    assert.strictEqual(cfg.language, 'en');
+  });
 });

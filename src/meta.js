@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { slugifyFileBase } from './note.js';
 
 export function parseFrontmatter(content) {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -27,7 +28,9 @@ export function updateMOC(wikiPath) {
   for (const file of files) {
     const content = fs.readFileSync(path.join(notesDir, file), 'utf8');
     const fm = parseFrontmatter(content);
-    const domain = fm.domain || 'uncategorized';
+    // Frontmatter is model-controlled: slugify before it becomes a filename so
+    // a value like "../../x" can never write outside moc/.
+    const domain = slugifyFileBase(fm.domain || '') || 'uncategorized';
     const topic = fm.topic || '';
     const slug = path.basename(file, '.md');
     const title = fm.title || slug;
@@ -39,6 +42,19 @@ export function updateMOC(wikiPath) {
 
   const mocDir = path.join(wikiPath, 'moc');
   if (!fs.existsSync(mocDir)) fs.mkdirSync(mocDir, { recursive: true });
+
+  // Remove MOC files whose domain no longer exists — derived files are
+  // tooling-owned. Scoped to true orphans (a blanket wipe trips Windows EPERM
+  // when a sync client holds a handle); locked files degrade to a warning.
+  for (const f of fs.readdirSync(mocDir).filter(f => f.endsWith('.md'))) {
+    if (byDomain[path.basename(f, '.md')]) continue;
+    try {
+      fs.rmSync(path.join(mocDir, f), { force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      console.warn(`Warning: could not remove stale MOC ${f}; leaving it in place.`);
+    }
+  }
 
   for (const [domain, topics] of Object.entries(byDomain)) {
     let mocContent = '';
@@ -91,6 +107,19 @@ export function hashSource(content) {
   return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
 }
 
+// One ledger reader for the whole pipeline: a corrupt ingested.json is a loud
+// error for writers (ingest must not silently re-ingest everything) and a warned
+// skip for readers (findStaleSources).
+export function readLedger(wikiPath) {
+  const ledgerPath = path.join(wikiPath, 'meta', 'ingested.json');
+  if (!fs.existsSync(ledgerPath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  } catch (cause) {
+    throw new Error(`meta/ingested.json is corrupt — repair or remove it: ${cause.message}`, { cause });
+  }
+}
+
 // Staleness detection: `wiki ingest` records, per source-content hash, the vault
 // copy it read (`file` + `fileHash`) and the notes it produced. A source file
 // whose current bytes match no recorded fileHash has changed since it was last
@@ -98,10 +127,11 @@ export function hashSource(content) {
 // the source was deleted from under its notes. Entries without `file`/`fileHash`
 // predate this tracking and are skipped.
 export function findStaleSources(wikiPath) {
-  const ledgerPath = path.join(wikiPath, 'meta', 'ingested.json');
-  if (!fs.existsSync(ledgerPath)) return [];
   let ledger;
-  try { ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')); } catch { return []; }
+  try { ledger = readLedger(wikiPath); } catch (e) {
+    console.warn(`Warning: ${e.message}`);
+    return [];
+  }
 
   // Re-ingests of an edited source add a second entry for the same file; the
   // file is fresh if ANY entry matches its current content.

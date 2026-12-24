@@ -3,6 +3,7 @@ import { getContentPrompt, getFormatPrompt, getRefinePrompt, getSuggestionsPromp
 import { getProvider } from './provider.js';
 import { validateNote } from './validator.js';
 import { completeChat, parseJsonObject } from './llm-runtime.js';
+import { yamlScalar } from './note.js';
 
 async function chat(config, providerName, OpenAIClient, { system, user }, { json = false } = {}) {
   const { client, model } = getProvider(config, providerName, OpenAIClient);
@@ -38,7 +39,9 @@ function renderNote(frontmatter, body) {
     } else if ((key === 'created' || key === 'updated') && !value) {
       value = today;
     }
-    lines.push(`${key}: ${value}`);
+    // tags/aliases are already rendered flow sequences; every other scalar is
+    // YAML-escaped so a colon/newline in a model-supplied title can't break parsing.
+    lines.push(`${key}: ${(key === 'tags' || key === 'aliases') ? value : yamlScalar(value)}`);
   }
   return `---\n${lines.join('\n')}\n---\n\n${String(body).trim()}\n`;
 }
@@ -59,21 +62,30 @@ export function assembleNote(raw) {
 // Dates are code's job: the prompts never ask the model for created/updated
 // (renderNote stamps today when absent), so any rewrite of an existing note must
 // restore its original created: in code. No-op when `source` has no created line.
+// Frontmatter-anchored: a body line starting `created:` must never be touched.
 export function carryCreated(source, note) {
-  const created = source.match(/^created:[^\S\r\n]*(\S.*)$/m)?.[1]?.trim();
+  const srcFm = source.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1];
+  const created = srcFm?.match(/^created:[^\S\r\n]*(\S.*)$/m)?.[1]?.trim();
   if (!created) return note;
-  return note.replace(/^created:.*$/m, `created: ${created}`);
+  const m = note.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+  if (!m) return note;
+  const fm = m[2].replace(/^created:.*$/m, `created: ${created}`);
+  return note.slice(0, m.index) + m[1] + fm + m[3] + note.slice(m.index + m[0].length);
 }
 
 // Aliases are part of how links resolve to a note, so a rewrite that omits them
 // must not silently drop them. No-op when the existing note has none, or when
-// the rewrite carried its own non-empty list.
+// the rewrite carried its own non-empty list. Frontmatter-anchored like carryCreated.
 export function carryAliases(source, note) {
-  const prior = source.match(/^aliases:[^\S\r\n]*(\S.*)$/m)?.[1]?.trim();
+  const srcFm = source.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1];
+  const prior = srcFm?.match(/^aliases:[^\S\r\n]*(\S.*)$/m)?.[1]?.trim();
   if (!prior || prior === '[]') return note;
-  const current = note.match(/^aliases:[^\S\r\n]*(.*)$/m)?.[1]?.trim();
+  const m = note.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+  if (!m) return note;
+  const current = m[2].match(/^aliases:[^\S\r\n]*(.*)$/m)?.[1]?.trim();
   if (current && current !== '[]') return note;
-  return note.replace(/^aliases:.*$/m, `aliases: ${prior}`);
+  const fm = m[2].replace(/^aliases:.*$/m, `aliases: ${prior}`);
+  return note.slice(0, m.index) + m[1] + fm + m[3] + note.slice(m.index + m[0].length);
 }
 
 // Validate → at most ONE corrective call → best-effort. A persistently invalid
@@ -87,7 +99,9 @@ export async function repairNote(config, { note, providerName = 'default' }, Ope
   const repaired = carryCreated(note, assembleNote(raw) || raw);
 
   const remaining = validateNote(repaired);
-  const best = remaining.length <= errors.length ? repaired : note;
+  // Strictly-better only: on an error-count tie the repair may have swapped in
+  // different (possibly worse) errors, so keep the original.
+  const best = remaining.length < errors.length ? repaired : note;
   const bestErrors = Math.min(remaining.length, errors.length);
   if (bestErrors > 0) {
     console.warn(`Note saved with unresolved schema issues:\n  - ${validateNote(best).join('\n  - ')}`);

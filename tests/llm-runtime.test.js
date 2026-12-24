@@ -11,6 +11,12 @@ describe('structured output', () => {
   test('rejects malformed JSON', () => {
     assert.throws(() => parseJsonObject('{broken}'), StructuredOutputError);
   });
+
+  test('preserves code fences inside JSON string values', () => {
+    const body = 'Example:\n```js\nconsole.log(1)\n```\ndone';
+    const raw = '```json\n' + JSON.stringify({ frontmatter: { title: 'T' }, body }) + '\n```';
+    assert.equal(parseJsonObject(raw).body, body);
+  });
 });
 
 describe('error recovery', () => {

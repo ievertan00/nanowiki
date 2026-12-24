@@ -125,8 +125,18 @@ export function sourceFrontmatterValue(filename, url = null) {
   return url ? JSON.stringify(url) : sourceWikilink(filename);
 }
 
-function slugifyFileBase(title) {
-  return title.replace(/[^a-zA-Z0-9一-鿿]+/g, '-').replace(/^-|-$/g, '');
+export function slugifyFileBase(title) {
+  return String(title).replace(/[^a-zA-Z0-9一-鿿]+/g, '-').replace(/^-|-$/g, '');
+}
+
+// Plain YAML scalars break on ": ", " #", newlines, or a leading indicator
+// character — quote those (JSON.stringify output is a valid YAML double-quoted
+// scalar). Over-quoting is harmless; under-quoting corrupts frontmatter.
+export function yamlScalar(value) {
+  const s = String(value ?? '');
+  if (s === '') return s;
+  if (/[\r\n]|: |\s#|^\s|\s$|:$|^[-?:,\[\]{}#&*!|>'"%@`]/.test(s)) return JSON.stringify(s);
+  return s;
 }
 
 function uniqueFilePath(dir, base, ext) {
@@ -141,7 +151,7 @@ export function saveSource(wikiPath, { title, question, content }) {
   const sourcesDir = path.join(wikiPath, 'sources');
   const fullPath = uniqueFilePath(sourcesDir, slugifyFileBase(title), '.md');
   const today = new Date().toISOString().slice(0, 10);
-  const header = `---\ntitle: ${title}\nquestion: ${question}\ncreated: ${today}\n---\n\n`;
+  const header = `---\ntitle: ${yamlScalar(title)}\nquestion: ${yamlScalar(question)}\ncreated: ${today}\n---\n\n`;
   fs.writeFileSync(fullPath, header + content);
   return fullPath;
 }
@@ -150,7 +160,7 @@ export function saveFetchedSource(wikiPath, { title, url, content, sourceType = 
   const sourcesDir = path.join(wikiPath, 'sources');
   const fullPath = uniqueFilePath(sourcesDir, slugifyFileBase(title), '.md');
   const today = new Date().toISOString().slice(0, 10);
-  const header = `---\ntitle: ${title}\nurl: ${url}\ntype: ${sourceType}\nfetched: ${today}\n---\n\n`;
+  const header = `---\ntitle: ${yamlScalar(title)}\nurl: ${yamlScalar(url)}\ntype: ${sourceType}\nfetched: ${today}\n---\n\n`;
   fs.writeFileSync(fullPath, header + content);
   return fullPath;
 }
@@ -167,8 +177,11 @@ export function saveNote(wikiPath, { title, content, allowOverwrite = false, slu
   // in-place-overwrite callers (update, ingest fan-out, applyLintOps) so a re-save
   // never recomputes/double-prefixes the name. New notes derive the schema name from
   // the frontmatter domain/topic prefix + the title arg, falling back to title-only.
-  const domain = content.match(/^domain:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, '');
-  const topic = content.match(/^topic:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, '');
+  // Frontmatter-anchored so a body line starting `domain:`/`topic:` can't hijack
+  // the filename derivation.
+  const fmBlock = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || '';
+  const domain = fmBlock.match(/^domain:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, '');
+  const topic = fmBlock.match(/^topic:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, '');
   const base = slug != null
     ? slug
     : (schemaName({ domain, topic, title }) || title.replace(/[^a-zA-Z0-9一-鿿]+/g, '-').replace(/^-|-$/g, ''));
@@ -200,8 +213,10 @@ export function appendToSection(content, section, line) {
   return `${before}\n${line}\n${after ? '\n' + after : ''}`;
 }
 
+// Bounded at the next ## heading so a section a human added after Human Insight
+// is not captured (and later clobbered by restoreHumanInsight).
 export function extractHumanInsight(content) {
-  const match = content.match(/^## Human Insight\s*\n([\s\S]*)$/m);
+  const match = content.match(/^## Human Insight\s*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/m);
   if (!match) return null;
   const text = match[1].trim();
   return text.length > 0 ? text : null;
@@ -209,5 +224,12 @@ export function extractHumanInsight(content) {
 
 export function restoreHumanInsight(content, insight) {
   if (!insight) return content;
-  return content.replace(/^## Human Insight[\s\S]*$/m, `## Human Insight\n\n${insight}`);
+  // A rewrite that dropped the heading must not drop the insight with it —
+  // append the section instead of silently losing the human's writing.
+  if (!/^## Human Insight[^\S\r\n]*$/m.test(content)) {
+    return `${content.trimEnd()}\n\n## Human Insight\n\n${insight}\n`;
+  }
+  return content
+    .replace(/^## Human Insight[\s\S]*?(?=^## |(?![\s\S]))/m, `## Human Insight\n\n${insight}\n\n`)
+    .replace(/\s+$/, '\n');
 }

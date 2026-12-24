@@ -140,7 +140,8 @@ frontmatter, body skeleton, slug rule, and invariants. Everything below assumes 
      naturally into the most appropriate existing section of that note (for a literature
      note usually `Source Facts` or `Connections`; for an atomic note `Explanation` or
      `Connections`), **preserving all existing content**, bump `updated:` to today,
-     restore the Human Insight body verbatim, and write it back.
+     restore the Human Insight body verbatim (if the rewrite dropped the heading, append
+     `## Human Insight` with that body at the end — never drop it), and write it back.
    - Append ` ^[<source-file-basename-without-extension>]` to every bullet you add to
      `Source Facts` — the citation marker tying the fact to the file in `sources/` —
      and copy every existing `^[...]` marker verbatim (see `note-schema.md` invariants).

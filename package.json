@@ -1,6 +1,6 @@
 {
   "name": "personal-wiki-cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Personal Wiki CLI inspired by Karpathy",
   "main": "bin/wiki.js",
   "bin": {

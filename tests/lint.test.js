@@ -3,7 +3,7 @@ import { test, describe, beforeEach, afterEach } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { extractLintOps, applyLintOps, findOrphans, checkCitations, renameToSchema, backfillSources } from '../src/lint.js';
+import { extractLintOps, applyLintOps, findOrphans, checkCitations, renameToSchema, backfillSources, lintWiki, consolidateDomains } from '../src/lint.js';
 
 function noteWith(connections = '') {
   return [
@@ -333,5 +333,61 @@ describe('renameToSchema', () => {
       fs.renameSync = originalRename;
     }
     assert.ok(fs.existsSync(path.join(vault, 'notes', 'Locked.md')));
+  });
+});
+
+describe('LLM lint resilience', () => {
+  let vault, config;
+
+  beforeEach(() => {
+    vault = fs.mkdtempSync(path.join(os.tmpdir(), 'wiki-test-lint-llm-'));
+    ['notes', 'moc', 'meta'].forEach(d => fs.mkdirSync(path.join(vault, d)));
+    config = { wikiPath: vault, language: 'en', providers: { default: { apiKey: 'k', baseURL: 'http://x', model: 'm' } } };
+  });
+
+  afterEach(() => {
+    fs.rmSync(vault, { recursive: true, force: true });
+  });
+
+  function mockClient(replies) {
+    const calls = [];
+    class MockOpenAI {
+      constructor() {
+        this.chat = { completions: { create: async (payload) => {
+          calls.push(payload);
+          const r = replies.shift();
+          if (r instanceof Error) throw r;
+          return { choices: [{ message: { content: r } }] };
+        } } };
+      }
+    }
+    return { MockOpenAI, calls };
+  }
+
+  test('lintWiki retries a transient provider error instead of aborting', async () => {
+    fs.writeFileSync(path.join(vault, 'notes', 'a.md'), noteWith());
+    const { MockOpenAI, calls } = mockClient([
+      Object.assign(new Error('rate limited'), { status: 429 }),
+      '## Report\nAll good.'
+    ]);
+    const { report } = await lintWiki(config, {}, MockOpenAI);
+    assert.match(report, /All good\./);
+    assert.strictEqual(calls.length, 2);
+  });
+
+  test('consolidateDomains retries, re-tags notes, and removes the merged-away MOC', async () => {
+    fs.writeFileSync(path.join(vault, 'notes', 'a.md'), noteWith());
+    fs.writeFileSync(path.join(vault, 'notes', 'b.md'), noteWith().replace('domain: ai', 'domain: artificial-intelligence'));
+    fs.writeFileSync(path.join(vault, 'moc', 'artificial-intelligence.md'), 'stale');
+    fs.writeFileSync(path.join(vault, 'wiki-config.json'), JSON.stringify({ domains: { ai: ['llm'], 'artificial-intelligence': ['llm'] } }));
+    const { MockOpenAI, calls } = mockClient([
+      Object.assign(new Error('rate limited'), { status: 429 }),
+      '{"groups":[{"canonical":"ai","variants":["artificial-intelligence"]}]}'
+    ]);
+    const summary = await consolidateDomains(config, {}, MockOpenAI);
+    assert.match(summary, /Merged/);
+    assert.strictEqual(calls.length, 2);
+    assert.match(fs.readFileSync(path.join(vault, 'notes', 'b.md'), 'utf8'), /^domain: ai$/m);
+    assert.ok(!fs.existsSync(path.join(vault, 'moc', 'artificial-intelligence.md')));
   });
 });

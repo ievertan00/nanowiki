@@ -64,7 +64,9 @@ frontmatter, body skeleton, slug rule, and invariants. Everything below assumes 
      existing note, carry over its current `source:` value unchanged (empty if it had none).
 
 5. **Restore Human Insight.** Replace the `## Human Insight` section of your output with
-   the body you captured in step 2 (verbatim). If there was none, leave it empty.
+   the body you captured in step 2 (verbatim). If your output lacks the heading, append
+   `## Human Insight` with the captured body at the end — never drop the captured text.
+   If there was none, leave it empty.
 
 6. **Write the note.** Derive `title` from the frontmatter (fall back to the input
    file's basename). Compute the slug and write `notes/<slug>.md`.

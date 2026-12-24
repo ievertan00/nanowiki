@@ -3,7 +3,7 @@ import { test, describe, beforeEach, afterEach } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { saveNote, saveSource, saveFetchedSource, schemaName, extractHumanInsight, restoreHumanInsight, appendToSection, sourceWikilink, sourceFrontmatterValue } from '../src/note.js';
+import { saveNote, saveSource, saveFetchedSource, schemaName, extractHumanInsight, restoreHumanInsight, appendToSection, sourceWikilink, sourceFrontmatterValue, yamlScalar } from '../src/note.js';
 
 const TODAY = new Date().toISOString().slice(0, 10);
 
@@ -228,5 +228,47 @@ describe('human insight', () => {
 
   test('extract returns null when the section is empty', () => {
     assert.strictEqual(extractHumanInsight('## Human Insight\n\n   \n'), null);
+  });
+
+  test('restore appends the section when the rewrite dropped the heading', () => {
+    const rewritten = '## TL;DR\n\nNew text.\n\n## Open Questions\n';
+    const restored = restoreHumanInsight(rewritten, 'My precious thought');
+    assert.match(restored, /## Human Insight\n\nMy precious thought\n$/);
+    assert.ok(restored.startsWith('## TL;DR'));
+  });
+
+  test('extract stops at the next heading and restore keeps later sections', () => {
+    const original = '## Human Insight\n\nMy thought.\n\n## Extra Section\n\nHuman-added tail.';
+    const insight = extractHumanInsight(original);
+    assert.strictEqual(insight, 'My thought.');
+    const restored = restoreHumanInsight(original, insight);
+    assert.match(restored, /## Extra Section\n\nHuman-added tail\./);
+  });
+});
+
+describe('yamlScalar', () => {
+  test('leaves plain scalars unquoted', () => {
+    assert.strictEqual(yamlScalar('Plain Title'), 'Plain Title');
+    assert.strictEqual(yamlScalar('2026-01-01'), '2026-01-01');
+    assert.strictEqual(yamlScalar('中文标题'), '中文标题');
+  });
+
+  test('quotes values that would break YAML plain scalars', () => {
+    assert.strictEqual(yamlScalar('Attention: A Survey'), JSON.stringify('Attention: A Survey'));
+    assert.strictEqual(yamlScalar('line1\nline2'), JSON.stringify('line1\nline2'));
+    assert.strictEqual(yamlScalar('[bracket]'), JSON.stringify('[bracket]'));
+    assert.strictEqual(yamlScalar('trailing colon:'), JSON.stringify('trailing colon:'));
+    assert.strictEqual(yamlScalar(''), '');
+  });
+
+  test('saveSource quotes a colon-bearing title so frontmatter stays valid', () => {
+    const vault = fs.mkdtempSync(path.join(os.tmpdir(), 'wiki-test-yaml-'));
+    fs.mkdirSync(path.join(vault, 'sources'));
+    try {
+      const p = saveSource(vault, { title: 'Attention: A Survey', question: 'what?', content: 'body' });
+      assert.match(fs.readFileSync(p, 'utf8'), /^title: "Attention: A Survey"$/m);
+    } finally {
+      fs.rmSync(vault, { recursive: true, force: true });
+    }
   });
 });

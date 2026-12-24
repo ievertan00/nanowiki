@@ -1,8 +1,9 @@
 import OpenAI from 'openai';
 import { getLintPrompt, getDomainMergePrompt } from './prompts.js';
 import { getProvider } from './provider.js';
-import { appendToSection, saveNote, schemaName, sourceWikilink } from './note.js';
+import { appendToSection, saveNote, schemaName, sourceWikilink, slugifyFileBase } from './note.js';
 import { parseFrontmatter } from './meta.js';
+import { completeChat } from './llm-runtime.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -49,7 +50,8 @@ function setNoteSource(content, newSource) {
 }
 
 function parseJSON(text) {
-  const cleaned = text.replace(/```json|```/g, '');
+  // Outer wrapper fence only — interior ``` may be part of string values.
+  const cleaned = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end === -1) return {};
@@ -216,11 +218,11 @@ export async function consolidateDomains(config, { providerName = 'default' }, O
   if (domainList.length > 1) {
     const { client, model } = getProvider(config, providerName, OpenAIClient);
     const { system, user } = getDomainMergePrompt(domainList);
-    const res = await client.chat.completions.create({
+    const raw = await completeChat(client, {
       model,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
     });
-    for (const g of (parseJSON(res.choices[0].message.content).groups || [])) {
+    for (const g of (parseJSON(raw).groups || [])) {
       const canonical = cleanName(g.canonical);
       if (!canonical || !universe.has(canonical)) continue;
       for (const v of (g.variants || [])) {
@@ -272,7 +274,10 @@ export async function consolidateDomains(config, { providerName = 'default' }, O
   let mocDeleted = 0;
   for (const name of mergedAway) {
     if (liveDomains.has(name)) continue;
-    const mocFile = path.join(mocDir, `${name}.md`);
+    // Same filename rule as updateMOC — domain values are model-controlled.
+    const mocSlug = slugifyFileBase(name);
+    if (!mocSlug) continue;
+    const mocFile = path.join(mocDir, `${mocSlug}.md`);
     if (fs.existsSync(mocFile)) { fs.rmSync(mocFile); mocDeleted++; }
   }
 
@@ -335,11 +340,11 @@ export async function lintWiki(config, { providerName = 'default' }, OpenAIClien
   for (const chunk of chunks) {
     const chunkOrphans = orphans.filter(o => chunk.slugs.has(o));
     const { system, user } = getLintPrompt(chunk.parts.join('\n\n---\n\n'), chunkOrphans, lang);
-    const result = await client.chat.completions.create({
+    const raw = await completeChat(client, {
       model,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
     });
-    const { ops, cleaned } = extractLintOps(result.choices[0].message.content);
+    const { ops, cleaned } = extractLintOps(raw);
     allOps.push(...ops);
     reports.push(chunks.length > 1
       ? `# Shard: ${[...chunk.domains].join(', ')}\n\n${cleaned}`

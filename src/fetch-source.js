@@ -86,7 +86,8 @@ async function runPythonTranscript(videoId, languages) {
   try {
     const { stdout } = await execFileAsync(python, [PYTHON_BRIDGE, videoId, JSON.stringify(languages)], {
       windowsHide: true,
-      maxBuffer: 50 * 1024 * 1024
+      maxBuffer: 50 * 1024 * 1024,
+      timeout: 120_000
     });
     return JSON.parse(stdout);
   } catch (error) {
@@ -118,7 +119,13 @@ export function parseReaderResponse(raw, url) {
 async function readViaJina(url, fetchImpl) {
   const headers = { 'X-Return-Format': 'markdown' };
   if (process.env.JINA_API_KEY) headers.Authorization = `Bearer ${process.env.JINA_API_KEY}`;
-  const res = await fetchImpl(READER + url, { headers });
+  let res;
+  try {
+    // Global fetch has no default timeout — a hung connection must not block ingest forever.
+    res = await fetchImpl(READER + url, { headers, signal: AbortSignal.timeout(60_000) });
+  } catch (e) {
+    throw new Error(`Reader fetch failed for ${url}: ${e.message}`);
+  }
   if (!res.ok) {
     throw new Error(`Reader fetch failed (HTTP ${res.status}) for ${url}. A Clash/TUN VPN may be blocking r.jina.ai — check your network.`);
   }

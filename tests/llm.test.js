@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateNote, answerQuestion, refineAnswer, suggestQuestions, formatNote, repairNote, carryCreated, carryAliases, queryWiki, synthesize } from '../src/llm.js';
+import { generateNote, answerQuestion, refineAnswer, suggestQuestions, formatNote, repairNote, carryCreated, carryAliases, queryWiki, synthesize, assembleNote } from '../src/llm.js';
 import { validateNote } from '../src/validator.js';
 
 const VALID_BODY = [
@@ -173,6 +173,15 @@ describe('verified generation', () => {
     const result = await repairNote(config, { note: broken }, MockOpenAI);
     assert.match(result, /created: 2024-01-01/);
   });
+
+  test('repair keeps the original when the repair only trades errors (count tie)', async () => {
+    const valid = await formatNote(config, { content: 'x' }, makeMock([VALID_JSON]).MockOpenAI);
+    const broken = valid.replace('## Explanation', '## Wrong Section'); // 1 error
+    const traded = VALID_JSON.replace('## Connections', '## Nope'); // repair reply: also 1 error
+    const { MockOpenAI } = makeMock([traded]);
+    const result = await repairNote(config, { note: broken }, MockOpenAI);
+    assert.strictEqual(result, broken);
+  });
 });
 
 describe('synthesize', () => {
@@ -233,6 +242,14 @@ describe('carryCreated', () => {
     const note = '---\ncreated: 2026-06-11\n---';
     assert.strictEqual(carryCreated('no frontmatter here', note), note);
   });
+
+  test('only touches frontmatter — a body line starting created: is left alone', () => {
+    const source = '---\ncreated: 2024-01-01\n---\nbody';
+    const note = '---\ncreated: 2026-06-11\n---\n\n## Explanation\ncreated: not a date\n';
+    const out = carryCreated(source, note);
+    assert.match(out, /^created: 2024-01-01$/m);
+    assert.match(out, /created: not a date/);
+  });
 });
 
 describe('carryAliases', () => {
@@ -249,6 +266,14 @@ describe('carryAliases', () => {
     const note = '---\naliases: []\n---';
     assert.strictEqual(carryAliases('---\ntitle: x\n---', note), note);
     assert.strictEqual(carryAliases('---\naliases: []\n---', note), note);
+  });
+
+  test('only touches frontmatter — a body line starting aliases: is left alone', () => {
+    const source = '---\naliases: [KV Cache]\n---\nbody';
+    const note = '---\naliases: []\n---\n\n## Explanation\naliases: example text\n';
+    const out = carryAliases(source, note);
+    assert.match(out, /^aliases: \[KV Cache\]$/m);
+    assert.match(out, /aliases: example text/);
   });
 });
 
@@ -322,5 +347,20 @@ describe('interactive ask pieces', () => {
     await formatNote(config, { content: 'summary', forcedType: 'literature', sourceTitle: 'paper.md' }, MockOpenAI);
     assert.match(calls[0].payload.messages[1].content, /type: literature/);
     assert.match(calls[0].payload.messages[1].content, /source: paper\.md/);
+  });
+});
+
+describe('assembleNote', () => {
+  test('YAML-escapes a colon-bearing title from the model', () => {
+    const raw = JSON.stringify({ frontmatter: { title: 'Attention: A Survey', type: 'atomic' }, body: VALID_BODY });
+    const note = assembleNote(raw);
+    assert.match(note, /^title: "Attention: A Survey"$/m);
+    assert.match(note, /^type: atomic$/m);
+  });
+
+  test('keeps code fences inside the body intact', () => {
+    const body = '## TL;DR\n\n```js\nconsole.log(1)\n```';
+    const raw = '```json\n' + JSON.stringify({ frontmatter: { title: 'T' }, body }) + '\n```';
+    assert.ok(assembleNote(raw).includes('```js\nconsole.log(1)\n```'));
   });
 });

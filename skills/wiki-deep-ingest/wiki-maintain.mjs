@@ -529,7 +529,9 @@ function rebuildMOC() {
   if (!fs.existsSync(mocDir)) fs.mkdirSync(mocDir, { recursive: true });
   const byDomain = {};
   for (const { slug, fm } of notes) {
-    const domain = fm.domain || 'uncategorized';
+    // Frontmatter is model-controlled: slugify before it becomes a filename so
+    // a value like "../../x" can never write outside moc/. Same rule as the CLI.
+    const domain = schemaSlugify(fm.domain || '') || 'uncategorized';
     const topic = fm.topic || '';
     const title = fm.title || slug;
     (byDomain[domain] ??= {});
